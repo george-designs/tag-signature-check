@@ -1,0 +1,423 @@
+name: verify-public-tag
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Verify Linux v6.12 tag signature
+        shell: bash
+        env:
+          CTX_RUN_ID: ${{ github.run_id }}
+          CTX_RUN_ATTEMPT: ${{ github.run_attempt }}
+          CTX_EVENT: ${{ github.event_name }}
+          CTX_REF: ${{ github.ref }}
+          CTX_SHA: ${{ github.sha }}
+          CTX_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          CTX_RUNNER_ENV: ${{ runner.environment }}
+        run: |
+          set -Eeuo pipefail
+          set +x
+          umask 077
+          export PATH=/usr/bin:/bin LC_ALL=C
+
+          readonly URL='https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git'
+          readonly REF='refs/tags/v6.12'
+          readonly TAG='06090c9b622a7e1f797e775db4c035e0d779b76e'
+          readonly COMMIT='adc218676eef25575469234709c2d87185ca223a'
+          readonly TREE='ac4266ccaf1cf79e8fb22ad3e0d86deac358ffb9'
+          readonly PIN='ABAF11C65A2970B130ABE3C479BE3E4300411886'
+          readonly UID_MBOX='torvalds@kernel.org'
+
+          RESULT=HOLD
+          REASON='unexpected command failure or interruption'
+          WORK=''
+          GPG_ENV=()
+
+          fail() { RESULT=FAIL; REASON="$1"; exit 1; }
+          hold() { RESULT=HOLD; REASON="$1"; exit 2; }
+
+          # Log safety: fd 3 is the job log. Only say() writes to it. It carries fixed
+          # text, values that passed a strict check, and base64. Tool output on
+          # stdout/stderr goes to files and is published only as base64.
+          exec 3>&1
+          say() { printf "$@" >&3; }
+
+          # Explicit returns: errexit is off inside a function called with ||.
+          emit() {
+            local label=$1 file=$2 size sum body
+            size=$(wc -c <"$file") || return 1
+            [[ $size =~ ^[0-9]+$ ]] || return 1
+            (( size <= 131072 )) || return 1
+            sum=$(sha256sum <"$file") || return 1
+            sum=${sum%% *}
+            [[ $sum =~ ^[0-9a-f]{64}$ ]] || return 1
+            body=$(base64 --wrap=76 <"$file") || return 1
+            say 'evidence=%s bytes=%s sha256=%s\n' "$label" "$size" "$sum" || return 1
+            say '%s\n%s\n%s\n' "-----BEGIN BASE64 $label-----" "$body" \
+              "-----END BASE64 $label-----" || return 1
+          }
+
+          finish() {
+            local rc=$?
+            trap - EXIT
+            set +e
+            if [[ ${#GPG_ENV[@]} -gt 0 ]]; then
+              timeout 15 "${GPG_ENV[@]}" gpgconf --kill all
+            fi
+            if [[ -n $WORK ]]; then
+              if ! emit diagnostics "$WORK/diag.log" && [[ $RESULT == PASS ]]; then
+                RESULT=HOLD; REASON='diagnostic evidence could not be emitted'
+              fi
+            fi
+            if [[ $RESULT == PASS && $rc -ne 0 ]]; then
+              RESULT=HOLD; REASON='nonzero exit after verdict'
+            fi
+            if [[ $RESULT != PASS && $rc -eq 0 ]]; then rc=2; fi
+            say 'RESULT=%s\nREASON=%s\n' "$RESULT" "$REASON" || rc=2
+            exit "$rc"
+          }
+          trap finish EXIT
+
+          WORK=$(mktemp -d /tmp/tv.XXXXXX) || hold 'cannot create work directory'
+          exec >"$WORK/diag.log" 2>&1
+
+          say '== Context ==\n'
+          [[ $CTX_EVENT == workflow_dispatch ]] || hold 'unexpected event'
+          [[ $CTX_REF == refs/heads/main ]]     || hold 'not dispatched from main'
+          [[ $CTX_RUNNER_ENV == github-hosted ]] || hold 'runner is not github-hosted'
+          [[ $CTX_RUN_ID =~ ^[0-9]+$ && $CTX_RUN_ATTEMPT =~ ^[0-9]+$ ]] || hold 'run identifiers malformed'
+          [[ $CTX_WORKFLOW_SHA =~ ^[0-9a-f]{40}$ ]] || hold 'workflow SHA missing or malformed'
+          [[ $CTX_WORKFLOW_SHA == "$CTX_SHA" ]] || hold 'workflow SHA differs from run SHA'
+          [[ ${ImageOS:-} =~ ^[A-Za-z0-9._-]+$ && ${ImageVersion:-} =~ ^[A-Za-z0-9._-]+$ ]] \
+            || hold 'runner image details missing or malformed'
+          say 'run_id=%s\nrun_attempt=%s\nworkflow_sha=%s\n' \
+            "$CTX_RUN_ID" "$CTX_RUN_ATTEMPT" "$CTX_WORKFLOW_SHA"
+          say 'image_os=%s\nimage_version=%s\n' "$ImageOS" "$ImageVersion"
+
+          say '== Prerequisites ==\n'
+          for tool in git gpg gpgconf dirmngr awk sed grep sort base64 sha256sum \
+                      timeout wc mktemp env tr date uname; do
+            command -v "$tool" >/dev/null || hold 'required tool is missing'
+          done
+          os_id=$(. /etc/os-release && printf '%s %s' "$ID" "$VERSION_ID") \
+            || hold 'cannot read OS release'
+          [[ $os_id == 'ubuntu 24.04' ]] || hold 'unexpected operating system'
+          arch=$(uname -m) || hold 'cannot read architecture'
+          [[ $arch == x86_64 ]] || hold 'unexpected architecture'
+          say 'os=%s\narch=%s\n' "$os_id" "$arch"
+
+          git_line=$(git --version) || hold 'git version query failed'
+          git_ver=$(awk '{print $3}' <<<"$git_line") || hold 'cannot parse git version'
+          [[ $git_ver =~ ^[0-9]+(\.[0-9]+)+$ ]] || hold 'git version malformed'
+          printf '2.46.0\n%s\n' "$git_ver" | sort -V -C \
+            || hold 'git older than 2.46.0 or version comparison failed'
+          gpg --version >"$WORK/gpg.version" || hold 'gpg version query failed'
+          gpg_line=$(sed -n '1p' "$WORK/gpg.version") || hold 'cannot read gpg version'
+          gpg_ver=$(awk '{print $3}' <<<"$gpg_line") || hold 'cannot parse gpg version'
+          [[ $gpg_ver =~ ^2\.4\.[0-9]+$ ]] || hold 'GnuPG is not a 2.4.x release'
+          printf '%s\n' "$git_line" >"$WORK/git.version"
+          emit git.version "$WORK/git.version" || hold 'version evidence not emitted'
+          emit gpg.version "$WORK/gpg.version" || hold 'version evidence not emitted'
+          say 'git_version=%s\ngpg_version=%s\n' "$git_ver" "$gpg_ver"
+
+          if [[ -e /etc/gnupg ]]; then
+            [[ -d /etc/gnupg && -r /etc/gnupg && -x /etc/gnupg ]] \
+              || hold 'system GnuPG directory cannot be inspected'
+          fi
+          shopt -s nullglob
+          system_gpg_conf=(/etc/gnupg/*.conf)
+          shopt -u nullglob
+          [[ ${#system_gpg_conf[@]} -eq 0 ]] || hold 'system-wide GnuPG configuration present'
+
+          say '== Isolation ==\n'
+          mkdir -m 700 "$WORK/home" "$WORK/gnupg" "$WORK/xdg"
+          REPO="$WORK/repo.git"
+
+          BASE_ENV=(env -i PATH=/usr/bin:/bin LC_ALL=C TZ=UTC
+            HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/xdg" GNUPGHOME="$WORK/gnupg")
+          GPG_ENV=("${BASE_ENV[@]}")
+          GIT_COMMON=(GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+            GIT_ATTR_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1)
+          # Network-capable Git is used for exactly one fetch.
+          NET_GIT=("${BASE_ENV[@]}" "${GIT_COMMON[@]}" git
+            -c protocol.allow=never -c protocol.https.allow=always
+            -c protocol.version=2 -c http.followRedirects=false
+            -c http.sslVerify=true -c credential.helper=
+            -c core.hooksPath=/dev/null)
+          # Later Git: no lazy fetch. A set-but-empty allowlist permits no protocol.
+          LOCAL_GIT=("${BASE_ENV[@]}" "${GIT_COMMON[@]}"
+            GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL= git
+            -c protocol.allow=never -c core.hooksPath=/dev/null -C "$REPO")
+
+          printf '%s\n' 'no-auto-key-retrieve' 'no-auto-key-import' \
+            'trust-model pgp' > "$WORK/gnupg/gpg.conf"
+
+          say '== Fetch ==\n'
+          say 'source_url=%s\nsource_ref=%s\n' "$URL" "$REF"
+          "${BASE_ENV[@]}" "${GIT_COMMON[@]}" git init --quiet --bare \
+            --template= --object-format=sha1 "$REPO"
+          "${LOCAL_GIT[@]}" remote add origin "$URL"
+
+          # ulimit -f caps each written file at 20 MiB; it is not a network byte limit.
+          # errexit is off in this subshell (left of ||), so each step exits itself.
+          # Exit 97 before exec means the limit was not set and no fetch started.
+          rc=0
+          (
+            ulimit -f 20480 || exit 97
+            limit=$(ulimit -f) || exit 97
+            [[ $limit == 20480 ]] || exit 97
+            exec timeout --kill-after=10 180 "${NET_GIT[@]}" -C "$REPO" \
+              -c fetch.fsckObjects=true -c transfer.fsckObjects=true \
+              fetch --depth=1 --filter=tree:0 --no-tags \
+              --no-recurse-submodules --no-write-fetch-head \
+              origin "$REF:$REF"
+          ) >"$WORK/fetch.log" 2>&1 || rc=$?
+          say 'exit_fetch=%s\n' "$rc"
+          emit fetch.log "$WORK/fetch.log" || hold 'fetch evidence not emitted'
+          [[ $rc -ne 97 ]] || hold 'file-size limit not established, or fetch exited 97'
+          [[ $rc -eq 0 ]] || hold 'fetch failed, timed out, or exceeded size bound'
+          grc=0
+          grep -qi 'filtering not recognized' "$WORK/fetch.log" || grc=$?
+          case $grc in
+            0) hold 'server ignored partial-clone filter' ;;
+            1) ;;
+            *) hold 'filter-warning check could not run' ;;
+          esac
+
+          say '== Object checks ==\n'
+          got=$("${LOCAL_GIT[@]}" rev-parse --verify "$REF") || hold 'cannot resolve fetched ref'
+          [[ $got == "$TAG" ]] || fail 'ref does not resolve to expected tag object'
+
+          # Exactly the tag and its commit: no tree, blob, parent or extra object.
+          "${LOCAL_GIT[@]}" cat-file --batch-all-objects \
+            --batch-check='%(objectname) %(objecttype)' >"$WORK/objects.raw"
+          sort "$WORK/objects.raw" >"$WORK/objects.got"
+          printf '%s tag\n%s commit\n' "$TAG" "$COMMIT" | sort >"$WORK/objects.want"
+          objects_got=$(<"$WORK/objects.got")
+          objects_want=$(<"$WORK/objects.want")
+          [[ -n $objects_want && $objects_got == "$objects_want" ]] \
+            || hold 'object set differs from exactly {expected tag, expected commit}'
+
+          kind=$("${LOCAL_GIT[@]}" cat-file -t "$TAG")
+          [[ $kind == tag ]] || fail 'expected tag ID is not an annotated tag object'
+          "${LOCAL_GIT[@]}" cat-file tag "$TAG" >"$WORK/tag.raw"
+          got=$("${LOCAL_GIT[@]}" hash-object -t tag --stdin <"$WORK/tag.raw")
+          [[ $got == "$TAG" ]] || fail 'tag rehash mismatch'
+          h1=$(sed -n '1p' "$WORK/tag.raw")
+          h2=$(sed -n '2p' "$WORK/tag.raw")
+          h3=$(sed -n '3p' "$WORK/tag.raw")
+          [[ $h1 == "object $COMMIT" ]] || fail 'tag does not name expected commit'
+          [[ $h2 == 'type commit' ]]    || fail 'tag target type is not commit'
+          [[ $h3 == 'tag v6.12' ]]      || fail 'signed tag name is not v6.12'
+
+          kind=$("${LOCAL_GIT[@]}" cat-file -t "$COMMIT")
+          [[ $kind == commit ]] || fail 'tag target is not a commit object'
+          "${LOCAL_GIT[@]}" cat-file commit "$COMMIT" >"$WORK/commit.raw"
+          got=$("${LOCAL_GIT[@]}" hash-object -t commit --stdin <"$WORK/commit.raw")
+          [[ $got == "$COMMIT" ]] || fail 'commit rehash mismatch'
+          h1=$(sed -n '1p' "$WORK/commit.raw")
+          [[ $h1 == "tree $TREE" ]] || fail 'commit does not name expected tree'
+          say 'tag_id=%s\ncommit_id=%s\ntree_id=%s\n' "$TAG" "$COMMIT" "$TREE"
+          say 'git_object_checks=OK (integrity and linkage only; not authentication)\n'
+
+          begins=$(awk '$0=="-----BEGIN PGP SIGNATURE-----"{n++} END{print n+0}' "$WORK/tag.raw")
+          ends=$(awk '$0=="-----END PGP SIGNATURE-----"{n++} END{print n+0}' "$WORK/tag.raw")
+          last=$(sed -n '$p' "$WORK/tag.raw")
+          [[ $begins == 1 && $ends == 1 && $last == '-----END PGP SIGNATURE-----' ]] \
+            || hold 'tag lacks exactly one trailing OpenPGP signature block'
+
+          say '== Public key (WKD) ==\n'
+          say 'key_lookup=WKD %s\n' "$UID_MBOX"
+          rc=0
+          timeout --kill-after=10 90 "${GPG_ENV[@]}" gpg --batch --no-tty \
+            --auto-key-locate clear,nodefault,wkd \
+            --locate-external-keys "$UID_MBOX" >"$WORK/wkd.log" 2>&1 || rc=$?
+          say 'exit_wkd=%s\n' "$rc"
+          emit wkd.log "$WORK/wkd.log" || hold 'WKD evidence not emitted'
+          [[ $rc -eq 0 ]] || hold 'WKD lookup failed'
+
+          # From here on, GnuPG may not use dirmngr (its network component).
+          timeout 15 "${GPG_ENV[@]}" gpgconf --kill dirmngr
+          echo 'disable-dirmngr' >>"$WORK/gnupg/gpg.conf"
+
+          timeout 30 "${GPG_ENV[@]}" gpg --batch --no-tty --with-colons \
+            --fingerprint --fingerprint --list-keys >"$WORK/keys.col"
+          pubs=$(awk -F: '$1=="pub"{n++} END{print n+0}' "$WORK/keys.col")
+          [[ $pubs == 1 ]] || hold 'expected exactly one primary key'
+          primary=$(awk -F: '$1=="pub"{p=1;next} p && $1=="fpr"{print $10; p=0}' "$WORK/keys.col")
+          [[ $primary =~ ^[0-9A-F]{40}$ ]] || hold 'primary fingerprint missing or malformed'
+          [[ $primary == "$PIN" ]] || fail 'WKD primary key does not match pinned fingerprint'
+          pval=$(awk -F: '$1=="pub"{print $2}' "$WORK/keys.col")
+          pcap=$(awk -F: '$1=="pub"{print $12}' "$WORK/keys.col")
+          [[ $pval != r ]] || fail 'primary key is revoked'
+          [[ $pval =~ ^[-qomfu]?$ && $pcap != *D* ]] \
+            || hold 'primary key unusable (validity or capability field)'
+          say 'keyring_primary_fingerprint=%s\n' "$primary"
+
+          say '== Signature verification ==\n'
+          rc=0
+          timeout --kill-after=10 60 "${LOCAL_GIT[@]}" \
+            -c gpg.format=openpgp -c gpg.program=/usr/bin/gpg \
+            -c gpg.minTrustLevel=undefined \
+            verify-tag --raw "$TAG" >"$WORK/verify.out" 2>"$WORK/status" || rc=$?
+          say 'exit_verify_tag=%s\n' "$rc"
+          STATUS="$WORK/status"
+          emit verify.stdout "$WORK/verify.out" || hold 'verifier output not emitted'
+          emit gnupg.status "$STATUS" || hold 'status evidence not emitted'
+          [[ -s $STATUS ]] || hold 'no machine-readable status'
+          raw_size=$(wc -c <"$STATUS") || hold 'cannot size status output'
+          text_size=$(tr -d '\000' <"$STATUS" | wc -c) || hold 'cannot scan status output'
+          [[ $raw_size == "$text_size" ]] || hold 'NUL byte in status output'
+          line_re='^\[GNUPG:\] [A-Z0-9_]+( [^ [:cntrl:]]+)*$'
+          malformed=0
+          while IFS= read -r line || [[ -n $line ]]; do
+            [[ $line =~ $line_re ]] || malformed=1
+          done <"$STATUS"
+          [[ $malformed == 0 ]] || hold 'malformed or non-status line in raw output'
+          count() { awk -v k="$1" '$2==k{n++} END{print n+0}' "$STATUS"; }
+
+          # Disqualifying evidence is evaluated before any positive evidence.
+          for k in BADSIG REVKEYSIG KEYREVOKED TRUST_NEVER; do
+            n=$(count "$k"); [[ $n == 0 ]] || fail "disqualifying status: $k"
+          done
+          for k in EXPSIG EXPKEYSIG KEYEXPIRED SIGEXPIRED; do
+            n=$(count "$k"); [[ $n == 0 ]] || hold "expiration status: $k"
+          done
+          for k in NO_PUBKEY ERRSIG NODATA FAILURE ERROR; do
+            n=$(count "$k"); [[ $n == 0 ]] || hold "unverifiable or error status: $k"
+          done
+
+          # Every remaining record must match its schema; other keywords stop the run.
+          num_re='^[0-9]+$'
+          date_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+          ts_re='^[1-9][0-9]{0,10}$'
+          fpr_re='^[0-9A-F]{40}$'
+          n_newsig=0 n_goodsig=0 n_validsig=0
+          n_trust=0 n_sigid=0 n_vcm=0
+          good_id='' valid_line='' sigid_date='' sigid_time=''
+          while IFS= read -r line || [[ -n $line ]]; do
+            read -r -a F <<<"$line" || hold 'cannot split status record'
+            nf=${#F[@]}
+            case ${F[1]} in
+              NEWSIG)
+                (( nf <= 3 )) || hold 'NEWSIG schema'
+                n_newsig=$((n_newsig + 1)) ;;
+              KEY_CONSIDERED)
+                [[ $nf -eq 4 && ${F[2]} =~ $fpr_re && ${F[3]} =~ $num_re ]] \
+                  || hold 'KEY_CONSIDERED schema'
+                [[ ${F[2]} == "$PIN" ]] || hold 'another key was considered'
+                [[ ${F[3]} == 0 ]] || hold 'KEY_CONSIDERED flags are nonzero' ;;
+              SIG_ID)
+                [[ $nf -eq 5 && ${F[2]} =~ ^[A-Za-z0-9+/=]+$ &&
+                   ${F[3]} =~ $date_re && ${F[4]} =~ $ts_re ]] || hold 'SIG_ID schema'
+                sigid_date=${F[3]}; sigid_time=${F[4]}
+                n_sigid=$((n_sigid + 1)) ;;
+              GOODSIG)
+                [[ $n_newsig -eq 1 && $nf -ge 4 &&
+                   ${F[2]} =~ ^([0-9A-F]{16}|[0-9A-F]{40})$ ]] || hold 'GOODSIG schema or order'
+                good_id=${F[2]}
+                n_goodsig=$((n_goodsig + 1)) ;;
+              VALIDSIG)
+                [[ $n_newsig -eq 1 && $nf -eq 12 ]] || hold 'VALIDSIG field count or order'
+                valid_line=$line
+                n_validsig=$((n_validsig + 1)) ;;
+              TRUST_UNDEFINED)
+                [[ $n_newsig -eq 1 && $nf -ge 3 && $nf -le 5 && ${F[2]} == 0 ]] \
+                  || hold 'TRUST_UNDEFINED schema, order, or error token'
+                if (( nf >= 4 )); then
+                  [[ ${F[3]} == pgp ]] || hold 'trust model contradicts configured pgp'
+                fi
+                if (( nf == 5 )); then
+                  [[ ${F[4]} == ?*@?* ]] || hold 'TRUST_UNDEFINED mailbox malformed'
+                fi
+                n_trust=$((n_trust + 1)) ;;
+              VERIFICATION_COMPLIANCE_MODE)
+                (( nf >= 3 )) || hold 'compliance record schema'
+                for f in "${F[@]:2}"; do
+                  [[ $f =~ $num_re ]] || hold 'compliance flag malformed'
+                done
+                n_vcm=$((n_vcm + 1)) ;;
+              *) hold 'status keyword outside reviewed allowlist' ;;
+            esac
+          done <"$STATUS"
+          [[ $n_newsig -eq 1 && $n_goodsig -eq 1 && $n_validsig -eq 1 && $n_trust -eq 1 ]] \
+            || hold 'required status record missing or duplicated'
+          [[ $n_sigid -le 1 && $n_vcm -le 1 ]] || hold 'optional status record duplicated'
+
+          read -r -a V <<<"$valid_line" || hold 'cannot split VALIDSIG'
+          signer=${V[2]}; sig_date=${V[3]}; sig_time=${V[4]}; sig_expire=${V[5]}
+          sig_version=${V[6]}; reserved=${V[7]}; pk_algo=${V[8]}
+          hash_algo=${V[9]}; sig_class=${V[10]}; sig_primary=${V[11]}
+          [[ $signer =~ $fpr_re && $sig_primary =~ $fpr_re ]] \
+            || hold 'VALIDSIG fingerprint malformed'
+          [[ $sig_primary == "$PIN" ]] || fail 'valid signature belongs to a different primary key'
+          [[ $sig_date =~ $date_re && $sig_time =~ $ts_re ]] \
+            || hold 'VALIDSIG date or timestamp malformed'
+          derived_date=$(date -u -d "@$sig_time" +%F) || hold 'cannot convert signature time'
+          [[ $sig_date == "$derived_date" ]] || hold 'VALIDSIG date contradicts timestamp'
+          [[ $sig_expire == 0 ]] || hold 'signature carries an expiration time'
+          [[ $sig_version == 4 ]] || hold 'signature version is not 4'
+          [[ $reserved == 0 ]] || hold 'VALIDSIG reserved field is not 0'
+          [[ $pk_algo =~ ^(1|19|22)$ ]] || hold 'public-key algorithm not accepted'
+          [[ $hash_algo =~ ^(8|9|10)$ ]] || hold 'signature hash algorithm not accepted'
+          [[ $sig_class =~ ^0[01]$ ]] || hold 'unexpected signature class'
+          if (( n_sigid == 1 )); then
+            [[ $sigid_date == "$sig_date" && $sigid_time == "$sig_time" ]] \
+              || hold 'SIG_ID contradicts VALIDSIG'
+          fi
+          [[ $good_id == "$signer" || $good_id == "${signer: -16}" ]] \
+            || hold 'GOODSIG and VALIDSIG identify different keys'
+
+          # Signer may be the primary key or any of its subkeys; no subkey is pinned.
+          signer_rec=$(awk -F: -v s="$signer" '
+            $1=="pub"||$1=="sub"{v=$2; c=$12; a=$4; b=$3; w=1; next}
+            w && $1=="fpr"{ if ($10==s) print v ":" c ":" a ":" b; w=0 }' "$WORK/keys.col")
+          rec_re='^([-qomfu]?):([A-Za-z?]*):([0-9]+):([0-9]+)$'
+          [[ $signer_rec =~ $rec_re ]] \
+            || hold 'signing key is not a unique usable record under the pinned primary'
+          signer_caps=${BASH_REMATCH[2]}; signer_algo=${BASH_REMATCH[3]}
+          signer_bits=${BASH_REMATCH[4]}
+          [[ $signer_caps == *s* && $signer_caps != *D* ]] \
+            || hold 'signing key lacks signing capability or is disabled'
+          [[ $signer_algo == "$pk_algo" ]] || hold 'VALIDSIG algorithm contradicts key record'
+          if [[ $signer_algo == 1 ]]; then
+            (( signer_bits >= 2048 )) || hold 'RSA signing key shorter than 2048 bits'
+          fi
+          [[ $rc -eq 0 ]] || hold 'git verify-tag exit status is nonzero'
+
+          say 'signature_status=GOODSIG+VALIDSIG\n'
+          say 'signing_key_fingerprint=%s\nprimary_key_fingerprint=%s\n' \
+            "$signer" "$sig_primary"
+          say 'signature_timestamp=%s\npubkey_algo=%s\nhash_algo=%s\nsig_class=%s\n' \
+            "$sig_time" "$pk_algo" "$hash_algo" "$sig_class"
+          say 'warning=TRUST_UNDEFINED: fresh keyring; identity rests on the fingerprint pin\n'
+
+          say '== Recheck material ==\n'
+          timeout 30 "${GPG_ENV[@]}" gpg --batch --no-tty --armor \
+            --export-options export-minimal --export "$PIN" >"$WORK/key.asc"
+          tag_size=$(wc -c <"$WORK/tag.raw") || hold 'cannot size tag evidence'
+          key_size=$(wc -c <"$WORK/key.asc") || hold 'cannot size key evidence'
+          [[ $tag_size -gt 0 && $tag_size -le 16384 ]] || hold 'tag size outside log bound'
+          [[ $key_size -gt 0 && $key_size -le 65536 ]] || hold 'key size outside log bound'
+          emit tag.raw "$WORK/tag.raw" || hold 'tag evidence not emitted'
+          emit key.asc "$WORK/key.asc" || hold 'key evidence not emitted'
+
+          say '== Assumptions and limits ==\n'
+          say 'fingerprint_authority=kernel.org (single primary authority, Owner decision)\n'
+          say 'fingerprint_reference=https://www.kernel.org/category/signatures.html\n'
+          say 'fingerprint_reference=https://www.kernel.org/doc/wot/torvalds.html\n'
+          say 'fingerprint_reference_observed=2026-11-28 (planning session, not this run)\n'
+          say 'intended_destinations=git.kernel.org:443; kernel.org WKD hosts:443; DNS\n'
+          say 'network_note=destinations are intended; not enforced or captured\n'
+          say 'unresolved=GitHub platform and image; TLS/DNS; unpublished revocation; key custody; SHA-1 object IDs\n'
+          say 'scope=public v6.12 tag only; no local files or host kernel validated\n'
+
+          RESULT=PASS
+          REASON='all checks in this workflow succeeded'
